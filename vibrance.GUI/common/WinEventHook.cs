@@ -29,6 +29,17 @@ namespace vibrance.GUI.common
         [DllImport("user32.dll", SetLastError = true)]
         static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        private static readonly string[] IgnoredTransientWindowClasses =
+        {
+            "TaskSwitchingWnd",
+            "MultitaskingViewFrame",
+            "ForegroundStaging",
+            "XamlExplorerHostIslandWindow"
+        };
+
         private delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
         private struct WinEvent
@@ -218,6 +229,24 @@ namespace vibrance.GUI.common
 
         static void WinEventProc(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
         {
+            if (hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            StringBuilder className = new StringBuilder(256);
+            if (GetClassName(hwnd, className, className.Capacity) > 0)
+            {
+                string cls = className.ToString();
+                for (int i = 0; i < IgnoredTransientWindowClasses.Length; i++)
+                {
+                    if (string.Equals(cls, IgnoredTransientWindowClasses[i], StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                }
+            }
+
             uint processId;
             GetWindowThreadProcessId(hwnd, out processId);
             int windowTextLength = GetWindowTextLength(hwnd);

@@ -151,7 +151,10 @@ namespace vibrance.GUI.AMD.vendor
 
         public void Dispose()
         {
-            disposer?.Dispose();
+            if (disposer != null)
+            {
+                disposer.Dispose();
+            }
         }
 
         class Display

@@ -207,7 +207,7 @@ namespace vibrance.GUI.common
             }
             else if (e.ProgressPercentage == 2)
             {
-                this.statusLabel.Text = $"NVAPI Unloaded: {e.UserState}";
+                this.statusLabel.Text = string.Format("NVAPI Unloaded: {0}", e.UserState);
             }
         }
 

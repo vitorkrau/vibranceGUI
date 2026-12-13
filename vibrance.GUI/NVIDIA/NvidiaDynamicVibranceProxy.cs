@@ -107,6 +107,13 @@ namespace vibrance.GUI.NVIDIA
         [DllImport("user32.dll", CharSet = CharSet.Ansi)]
         static extern int GetWindowTextA([In] IntPtr hWnd, [In, Out] StringBuilder lpString, [In] int nMaxCount);
 
+        [DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool IsIconic(IntPtr hWnd);
+
         [DllImport(
             "vibranceDLL.dll",
             EntryPoint = "?getAssociatedNvidiaDisplayHandle@vibrance@vibranceDLL@@QAEHPBDH@Z",
@@ -133,6 +140,11 @@ namespace vibrance.GUI.NVIDIA
         private static Dictionary<string, Tuple<ResolutionModeWrapper, List<ResolutionModeWrapper>>> _windowsResolutionSettings;
         private WinEventHook _hook;
         private static Screen _gameScreen;
+        private static string _resolutionChangedDeviceName;
+        private static IntPtr _gameWindowHandle;
+        private static System.Threading.Timer _resolutionDebounceTimer;
+        private static readonly object _resolutionLock = new object();
+        private const int ResolutionSwitchDelayMs = 150;
 
         public NvidiaDynamicVibranceProxy(List<ApplicationSetting> savedApplicationSettings, Dictionary<string, Tuple<ResolutionModeWrapper, List<ResolutionModeWrapper>>> currentWindowsResolutionSettings)
         {
@@ -212,24 +224,30 @@ namespace vibrance.GUI.NVIDIA
             {
                 ApplicationSetting applicationSetting = _applicationSettings.FirstOrDefault(x => string.Equals(x.Name, e.ProcessName, StringComparison.OrdinalIgnoreCase));
                 if (applicationSetting != null)
-                {                  
+                {
+                    Screen screen = Screen.FromHandle(e.Handle);
+                    _gameScreen = screen;
+                    _gameWindowHandle = e.Handle;
+
                     int displayHandle = GetApplicationDisplayHandle(e.Handle);
-                    //test if changing the vibrance value is needed
-                    if (displayHandle != -1 && !equalsDVCLevel(displayHandle, applicationSetting.IngameLevel))
+                    // Update vibrance independently from resolution switching
+                    if (displayHandle != -1)
                     {
-                        //test if a resolution change is needed
-                        Screen screen = Screen.FromHandle(e.Handle);
-                        if (_vibranceInfo.neverChangeResolution == false && 
-                            applicationSetting.IsResolutionChangeNeeded && 
-                            IsResolutionChangeNeeded(screen, applicationSetting.ResolutionSettings) &&
-                            _windowsResolutionSettings.ContainsKey(screen.DeviceName) &&
-                            _windowsResolutionSettings[screen.DeviceName].Item2.Contains(applicationSetting.ResolutionSettings))
-                        {
-                            PerformResolutionChange(screen, applicationSetting.ResolutionSettings);
-                        }
-                        _gameScreen = screen;
                         _vibranceInfo.defaultHandle = displayHandle;
-                        setDVCLevel(_vibranceInfo.defaultHandle, applicationSetting.IngameLevel);
+                        if (!equalsDVCLevel(displayHandle, applicationSetting.IngameLevel))
+                        {
+                            setDVCLevel(_vibranceInfo.defaultHandle, applicationSetting.IngameLevel);
+                        }
+                    }
+
+                    // Always evaluate resolution change even if vibrance was already at IngameLevel
+                    if (_vibranceInfo.neverChangeResolution == false &&
+                        applicationSetting.IsResolutionChangeNeeded &&
+                        applicationSetting.ResolutionSettings != null &&
+                        _windowsResolutionSettings.ContainsKey(screen.DeviceName) &&
+                        _windowsResolutionSettings[screen.DeviceName].Item2.Contains(applicationSetting.ResolutionSettings))
+                    {
+                        ScheduleGameResolutionChange(e.Handle, screen, applicationSetting.ResolutionSettings);
                     }
                 }
                 else
@@ -238,22 +256,23 @@ namespace vibrance.GUI.NVIDIA
 
                     if (!isWindowActive(ref processHandle))
                         return;
-                    
-                    //test if a resolution change is needed
+
                     Screen currentScreen = Screen.FromHandle(processHandle);
-                    if (_vibranceInfo.neverChangeResolution == false && 
-                        _gameScreen != null && 
-                        _gameScreen.Equals(currentScreen) && 
-                        _windowsResolutionSettings.ContainsKey(currentScreen.DeviceName) &&
-                        IsResolutionChangeNeeded(currentScreen, _windowsResolutionSettings[currentScreen.DeviceName].Item1))
+
+                    // Only restore desktop resolution if vibranceGUI itself changed it, and either
+                    // the new foreground window is on that display or the game window was minimized.
+                    if (_vibranceInfo.neverChangeResolution == false &&
+                        _resolutionChangedDeviceName != null &&
+                        (string.Equals(_resolutionChangedDeviceName, currentScreen.DeviceName, StringComparison.OrdinalIgnoreCase) ||
+                         (_gameWindowHandle != IntPtr.Zero && IsIconic(_gameWindowHandle))))
                     {
-                        PerformResolutionChange(currentScreen, _windowsResolutionSettings[currentScreen.DeviceName].Item1);
+                        ScheduleRestoreResolution(processHandle, _resolutionChangedDeviceName);
                     }
 
                     //test if changing the vibrance value is needed
                     if (_vibranceInfo.affectPrimaryMonitorOnly && !equalsDVCLevel(_vibranceInfo.defaultHandle, _vibranceInfo.userVibranceSettingDefault))
                     {
-                        if(_gameScreen != null && !_gameScreen.DeviceName.Equals(currentScreen.DeviceName))
+                        if (_gameScreen != null && !_gameScreen.DeviceName.Equals(currentScreen.DeviceName))
                         {
                             return;
                         }
@@ -265,6 +284,76 @@ namespace vibrance.GUI.NVIDIA
                         _vibranceInfo.displayHandles.ForEach(handle => setDVCLevel(handle, _vibranceInfo.userVibranceSettingDefault));
                     }
                 }
+            }
+        }
+
+        private static void ScheduleGameResolutionChange(IntPtr expectedHwnd, Screen screen, ResolutionModeWrapper resolutionSettings)
+        {
+            lock (_resolutionLock)
+            {
+                if (_resolutionDebounceTimer != null)
+                {
+                    _resolutionDebounceTimer.Dispose();
+                    _resolutionDebounceTimer = null;
+                }
+
+                _resolutionDebounceTimer = new System.Threading.Timer(_ =>
+                {
+                    lock (_resolutionLock)
+                    {
+                        if (_vibranceInfo.neverChangeResolution || GetForegroundWindow() != expectedHwnd || IsIconic(expectedHwnd))
+                        {
+                            return;
+                        }
+
+                        if (IsResolutionChangeNeeded(screen, resolutionSettings))
+                        {
+                            if (ResolutionHelper.ChangeResolutionEx(resolutionSettings, screen.DeviceName))
+                            {
+                                _resolutionChangedDeviceName = screen.DeviceName;
+                            }
+                        }
+                        else
+                        {
+                            _resolutionChangedDeviceName = screen.DeviceName;
+                        }
+                    }
+                }, null, ResolutionSwitchDelayMs, Timeout.Infinite);
+            }
+        }
+
+        private static void ScheduleRestoreResolution(IntPtr expectedHwnd, string deviceName)
+        {
+            lock (_resolutionLock)
+            {
+                if (_resolutionDebounceTimer != null)
+                {
+                    _resolutionDebounceTimer.Dispose();
+                    _resolutionDebounceTimer = null;
+                }
+
+                _resolutionDebounceTimer = new System.Threading.Timer(_ =>
+                {
+                    lock (_resolutionLock)
+                    {
+                        if (_vibranceInfo.neverChangeResolution || _resolutionChangedDeviceName == null)
+                        {
+                            return;
+                        }
+
+                        // If the game regained focus during the debounce window, cancel the restore.
+                        IntPtr fg = GetForegroundWindow();
+                        if (fg == _gameWindowHandle && !IsIconic(_gameWindowHandle))
+                        {
+                            return;
+                        }
+
+                        if (ResolutionHelper.RestoreDefaultResolution(deviceName))
+                        {
+                            _resolutionChangedDeviceName = null;
+                        }
+                    }
+                }, null, ResolutionSwitchDelayMs, Timeout.Infinite);
             }
         }
 
@@ -357,7 +446,10 @@ namespace vibrance.GUI.NVIDIA
             return _vibranceInfo;
         }
 
-        public GraphicsAdapter GraphicsAdapter { get; } = GraphicsAdapter.Nvidia;
+        public GraphicsAdapter GraphicsAdapter
+        {
+            get { return GraphicsAdapter.Nvidia; }
+        }
 
         public bool UnloadLibraryEx()
         {
@@ -367,6 +459,21 @@ namespace vibrance.GUI.NVIDIA
 
         public void HandleDvcExit()
         {
+            lock (_resolutionLock)
+            {
+                if (_resolutionDebounceTimer != null)
+                {
+                    _resolutionDebounceTimer.Dispose();
+                    _resolutionDebounceTimer = null;
+                }
+
+                if (_resolutionChangedDeviceName != null)
+                {
+                    ResolutionHelper.RestoreDefaultResolution(_resolutionChangedDeviceName);
+                    _resolutionChangedDeviceName = null;
+                }
+            }
+
             if (_vibranceInfo.affectPrimaryMonitorOnly)
             {
                 setDVCLevel(_vibranceInfo.defaultHandle, _vibranceInfo.userVibranceSettingDefault);

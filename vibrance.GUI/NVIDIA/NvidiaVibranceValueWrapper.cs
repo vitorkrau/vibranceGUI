@@ -16,7 +16,7 @@ namespace vibrance.GUI.NVIDIA
 
         public int Value { get; set; }
 
-        public string Percentage { get; set; } = string.Empty;
+        public string Percentage { get; set; }
 
         private static List<NvidiaVibranceValueWrapper> GenerateSettingsWrapper()
         {

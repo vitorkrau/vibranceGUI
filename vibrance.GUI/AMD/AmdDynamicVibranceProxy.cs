@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using vibrance.GUI.AMD.vendor;
 using vibrance.GUI.common;
@@ -19,6 +20,11 @@ namespace vibrance.GUI.AMD
         private VibranceInfo _vibranceInfo;
         private WinEventHook _hook;
         private static Screen _gameScreen;
+        private string _resolutionChangedDeviceName;
+        private IntPtr _gameWindowHandle;
+        private System.Threading.Timer _resolutionDebounceTimer;
+        private readonly object _resolutionLock = new object();
+        private const int ResolutionSwitchDelayMs = 150;
 
         public AmdDynamicVibranceProxy(IAmdAdapter amdAdapter, List<ApplicationSetting> applicationSettings, Dictionary<string, Tuple<ResolutionModeWrapper, List<ResolutionModeWrapper>>> windowsResolutionSettings)
         {
@@ -87,6 +93,21 @@ namespace vibrance.GUI.AMD
 
         public void HandleDvcExit()
         {
+            lock (_resolutionLock)
+            {
+                if (_resolutionDebounceTimer != null)
+                {
+                    _resolutionDebounceTimer.Dispose();
+                    _resolutionDebounceTimer = null;
+                }
+
+                if (_resolutionChangedDeviceName != null)
+                {
+                    ResolutionHelper.RestoreDefaultResolution(_resolutionChangedDeviceName);
+                    _resolutionChangedDeviceName = null;
+                }
+            }
+
             _amdAdapter.SetSaturationOnAllDisplays(_vibranceInfo.userVibranceSettingDefault);
         }
 
@@ -100,10 +121,17 @@ namespace vibrance.GUI.AMD
             return _vibranceInfo;
         }
 
-        public GraphicsAdapter GraphicsAdapter { get; } = GraphicsAdapter.Amd;
+        public GraphicsAdapter GraphicsAdapter
+        {
+            get { return GraphicsAdapter.Amd; }
+        }
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsIconic(IntPtr hWnd);
 
         private void OnWinEventHook(object sender, WinEventHookEventArgs e)
         {
@@ -112,16 +140,17 @@ namespace vibrance.GUI.AMD
                 ApplicationSetting applicationSetting = _applicationSettings.FirstOrDefault(x => string.Equals(x.Name, e.ProcessName, StringComparison.OrdinalIgnoreCase));
                 if (applicationSetting != null)
                 {
-                    //test if a resolution change is needed
                     Screen screen = Screen.FromHandle(e.Handle);
-                    if (_vibranceInfo.neverChangeResolution == false && 
-                        applicationSetting.IsResolutionChangeNeeded && 
-                        IsResolutionChangeNeeded(screen, applicationSetting.ResolutionSettings) &&
+                    _gameScreen = screen;
+                    _gameWindowHandle = e.Handle;
+
+                    if (_vibranceInfo.neverChangeResolution == false &&
+                        applicationSetting.IsResolutionChangeNeeded &&
+                        applicationSetting.ResolutionSettings != null &&
                         _windowsResolutionSettings.ContainsKey(screen.DeviceName) &&
                         _windowsResolutionSettings[screen.DeviceName].Item2.Contains(applicationSetting.ResolutionSettings))
                     {
-                        _gameScreen = screen;
-                        PerformResolutionChange(screen, applicationSetting.ResolutionSettings);
+                        ScheduleGameResolutionChange(e.Handle, screen, applicationSetting.ResolutionSettings);
                     }
 
                     _amdAdapter.SetSaturationOnAllDisplays(_vibranceInfo.userVibranceSettingDefault);
@@ -140,18 +169,86 @@ namespace vibrance.GUI.AMD
                     if (GetForegroundWindow() != processHandle)
                         return;
 
-                    //test if a resolution change is needed
                     Screen screen = Screen.FromHandle(processHandle);
-                    if (_vibranceInfo.neverChangeResolution == false && 
-                        _gameScreen != null && _gameScreen.Equals(screen) && 
-                        _windowsResolutionSettings.ContainsKey(screen.DeviceName) &&
-                        IsResolutionChangeNeeded(screen, _windowsResolutionSettings[screen.DeviceName].Item1))
+                    if (_vibranceInfo.neverChangeResolution == false &&
+                        _resolutionChangedDeviceName != null &&
+                        (string.Equals(_resolutionChangedDeviceName, screen.DeviceName, StringComparison.OrdinalIgnoreCase) ||
+                         (_gameWindowHandle != IntPtr.Zero && IsIconic(_gameWindowHandle))))
                     {
-                        PerformResolutionChange(screen, _windowsResolutionSettings[screen.DeviceName].Item1);
+                        ScheduleRestoreResolution(_resolutionChangedDeviceName);
                     }
 
                     _amdAdapter.SetSaturationOnAllDisplays(_vibranceInfo.userVibranceSettingDefault);
                 }
+            }
+        }
+
+        private void ScheduleGameResolutionChange(IntPtr expectedHwnd, Screen screen, ResolutionModeWrapper resolutionSettings)
+        {
+            lock (_resolutionLock)
+            {
+                if (_resolutionDebounceTimer != null)
+                {
+                    _resolutionDebounceTimer.Dispose();
+                    _resolutionDebounceTimer = null;
+                }
+
+                _resolutionDebounceTimer = new System.Threading.Timer(_ =>
+                {
+                    lock (_resolutionLock)
+                    {
+                        if (_vibranceInfo.neverChangeResolution || GetForegroundWindow() != expectedHwnd || IsIconic(expectedHwnd))
+                        {
+                            return;
+                        }
+
+                        if (IsResolutionChangeNeeded(screen, resolutionSettings))
+                        {
+                            if (ResolutionHelper.ChangeResolutionEx(resolutionSettings, screen.DeviceName))
+                            {
+                                _resolutionChangedDeviceName = screen.DeviceName;
+                            }
+                        }
+                        else
+                        {
+                            _resolutionChangedDeviceName = screen.DeviceName;
+                        }
+                    }
+                }, null, ResolutionSwitchDelayMs, Timeout.Infinite);
+            }
+        }
+
+        private void ScheduleRestoreResolution(string deviceName)
+        {
+            lock (_resolutionLock)
+            {
+                if (_resolutionDebounceTimer != null)
+                {
+                    _resolutionDebounceTimer.Dispose();
+                    _resolutionDebounceTimer = null;
+                }
+
+                _resolutionDebounceTimer = new System.Threading.Timer(_ =>
+                {
+                    lock (_resolutionLock)
+                    {
+                        if (_vibranceInfo.neverChangeResolution || _resolutionChangedDeviceName == null)
+                        {
+                            return;
+                        }
+
+                        IntPtr fg = GetForegroundWindow();
+                        if (fg == _gameWindowHandle && !IsIconic(_gameWindowHandle))
+                        {
+                            return;
+                        }
+
+                        if (ResolutionHelper.RestoreDefaultResolution(deviceName))
+                        {
+                            _resolutionChangedDeviceName = null;
+                        }
+                    }
+                }, null, ResolutionSwitchDelayMs, Timeout.Infinite);
             }
         }
 

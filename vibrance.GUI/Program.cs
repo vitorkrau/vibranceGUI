@@ -53,7 +53,7 @@ namespace vibrance.GUI
             else if (adapter == GraphicsAdapter.Nvidia)
             {
                 const string nvidiaAdapterName = "vibranceDLL.dll";
-                string resourceName = $"{typeof(Program).Namespace}.NVIDIA.{nvidiaAdapterName}";
+                string resourceName = string.Format("{0}.NVIDIA.{1}", typeof(Program).Namespace, nvidiaAdapterName);
                 CommonUtils.LoadUnmanagedLibraryFromResource(
                     Assembly.GetExecutingAssembly(),
                     resourceName,

@@ -10,6 +10,11 @@ namespace vibrance.GUI.common
     class ResolutionHelper
     {
         private const int EnumCurrentSettings = -1;
+        private const uint DmDisplayFixedOutput = 0x20000000;
+        private const uint DmBitsPerPel = 0x00040000;
+        private const uint DmPelsWidth = 0x00080000;
+        private const uint DmPelsHeight = 0x00100000;
+        private const uint DmDisplayFrequency = 0x00400000;
 
         [DllImport("user32.dll")]
         public static extern bool EnumDisplaySettings(string deviceName, int modeNum, ref Devmode devMode);
@@ -98,30 +103,99 @@ namespace vibrance.GUI.common
             return false;
         }
 
-        public static bool ChangeResolutionEx(ResolutionModeWrapper resolutionMode, string lpszDeviceName)
+        private static bool TryFindMatchingDevmode(ResolutionModeWrapper resolutionMode, string lpszDeviceName, out Devmode matchedMode)
         {
             Devmode mode = new Devmode();
-            if (GetCurrentResolutionSettings(out mode, lpszDeviceName))
+            mode.dmSize = (ushort)Marshal.SizeOf(mode);
+
+            int index = 0;
+            while (EnumDisplaySettings(lpszDeviceName, index++, ref mode))
             {
-                mode.dmPelsWidth = resolutionMode.DmPelsWidth;
-                mode.dmPelsHeight = resolutionMode.DmPelsHeight;
-                mode.dmBitsPerPel = resolutionMode.DmBitsPerPel;
-                mode.dmDisplayFrequency = resolutionMode.DmDisplayFrequency;
-                mode.dmDisplayFixedOutput = resolutionMode.DmDisplayFixedOutput;
-
-
-                DispChange returnValue = (DispChange)ChangeDisplaySettingsEx(lpszDeviceName, ref mode, IntPtr.Zero, (ChangeDisplaySettingsFlags.CdsUpdateregistry | ChangeDisplaySettingsFlags.CdsNoreset), IntPtr.Zero);
-                ChangeDisplaySettingsEx(null, IntPtr.Zero, (IntPtr)null, ChangeDisplaySettingsFlags.CdsNone, (IntPtr)null);
-
-                if (DispChange.DispChangeSuccessful == returnValue)
+                if (mode.dmPelsWidth == resolutionMode.DmPelsWidth &&
+                    mode.dmPelsHeight == resolutionMode.DmPelsHeight &&
+                    mode.dmBitsPerPel == resolutionMode.DmBitsPerPel &&
+                    mode.dmDisplayFrequency == resolutionMode.DmDisplayFrequency &&
+                    mode.dmDisplayFixedOutput == resolutionMode.DmDisplayFixedOutput)
                 {
+                    matchedMode = mode;
                     return true;
                 }
-                else
+            }
+
+            matchedMode = new Devmode();
+            return false;
+        }
+
+        public static bool ChangeResolutionEx(ResolutionModeWrapper resolutionMode, string lpszDeviceName)
+        {
+            if (resolutionMode == null)
+            {
+                return false;
+            }
+
+            Devmode mode;
+            if (!TryFindMatchingDevmode(resolutionMode, lpszDeviceName, out mode))
+            {
+                if (!GetCurrentResolutionSettings(out mode, lpszDeviceName))
                 {
-                    MessageBox.Show("Changing the resolution failed: " + Enum.GetName(typeof(DispChange), returnValue));
+                    return false;
                 }
             }
+
+            mode.dmPelsWidth = resolutionMode.DmPelsWidth;
+            mode.dmPelsHeight = resolutionMode.DmPelsHeight;
+            mode.dmBitsPerPel = resolutionMode.DmBitsPerPel;
+            mode.dmDisplayFrequency = resolutionMode.DmDisplayFrequency;
+            mode.dmDisplayFixedOutput = resolutionMode.DmDisplayFixedOutput;
+            mode.dmFields = DmPelsWidth | DmPelsHeight | DmBitsPerPel | DmDisplayFrequency | DmDisplayFixedOutput;
+
+            // Use CDS_FULLSCREEN for temporary game resolution changes so Windows registry
+            // and multi-monitor positions (e.g. secondary monitor dmPosition) are never corrupted.
+            DispChange returnValue = ChangeDisplaySettingsEx(
+                lpszDeviceName,
+                ref mode,
+                IntPtr.Zero,
+                ChangeDisplaySettingsFlags.CdsFullscreen,
+                IntPtr.Zero);
+
+            if (returnValue == DispChange.DispChangeBadmode)
+            {
+                // Some drivers reject DM_DISPLAYFIXEDOUTPUT on native modes; retry without it.
+                mode.dmFields = DmPelsWidth | DmPelsHeight | DmBitsPerPel | DmDisplayFrequency;
+                returnValue = ChangeDisplaySettingsEx(
+                    lpszDeviceName,
+                    ref mode,
+                    IntPtr.Zero,
+                    ChangeDisplaySettingsFlags.CdsFullscreen,
+                    IntPtr.Zero);
+            }
+
+            if (returnValue == DispChange.DispChangeSuccessful)
+            {
+                return true;
+            }
+
+            VibranceGUI.Log("Changing the resolution failed on " + lpszDeviceName + ": " + Enum.GetName(typeof(DispChange), returnValue));
+            return false;
+        }
+
+        public static bool RestoreDefaultResolution(string lpszDeviceName)
+        {
+            // Passing NULL lpDevMode with CDS_NONE restores the monitor's clean Windows registry
+            // desktop resolution without touching multi-monitor topology or using stale startup values.
+            DispChange returnValue = ChangeDisplaySettingsEx(
+                lpszDeviceName,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                ChangeDisplaySettingsFlags.CdsNone,
+                IntPtr.Zero);
+
+            if (returnValue == DispChange.DispChangeSuccessful)
+            {
+                return true;
+            }
+
+            VibranceGUI.Log("Restoring default resolution failed on " + lpszDeviceName + ": " + Enum.GetName(typeof(DispChange), returnValue));
             return false;
         }
     }
